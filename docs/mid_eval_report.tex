@@ -1,0 +1,166 @@
+% IE415 - Mid-Evaluation Report (Group 21)
+% Compile:  pdflatex mid_eval_report.tex   (or upload to Overleaf)
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{titlesec}
+\usepackage{hyperref}
+\usepackage{graphicx}
+
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue!60!black}
+
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{2.2ex}{1.0ex}
+
+\setlist{itemsep=0.6ex,topsep=0.8ex,leftmargin=1.4em}
+\setlength{\parskip}{0.9ex plus 0.3ex}
+\setlength{\parindent}{0pt}
+
+% ---- FILL IN BEFORE SUBMITTING ----
+\newcommand{\groupid}{21}
+\newcommand{\teamleader}{Jeel Thummar (202301047)}
+\newcommand{\repourl}{https://github.com/Jeel3011/CAS}
+% -----------------------------------
+
+\begin{document}
+
+\begin{center}
+  {\Large \textbf{IE415 Control of Autonomous Systems}}\\[2pt]
+  {\large Mid-Evaluation Report}\\[3pt]
+  \textbf{Project:} Visual Inertial SLAM with Fiducial Landmark Anchors\\[1pt]
+  \textbf{Group:} \groupid \quad \textbf{Team Leader:} \teamleader\\[1pt]
+  \textbf{Date:} 5 November 2025
+\end{center}
+
+\vspace{1ex}
+
+\section{What we are building}
+
+The idea is simple. A person walks through a room holding an Android phone.
+The room has a handful of ArUco markers stuck on the walls. We want the system
+to figure out where the person walked and to draw that path on a map of the
+room, using only the phone's camera and IMU.
+
+The markers are not the whole answer. They help the system stay accurate,
+anchor it to a known room frame, and recognise when the person comes back to
+a place they have already been. But the trajectory has to keep going even
+when no marker is in sight, using the visual and inertial data on their own.
+
+\section{Architecture and framework (locked)}
+
+We picked the \textbf{Phone and Laptop Hybrid} architecture.
+The phone does the recording. The laptop does the heavy work (calibration,
+pose estimation, graph optimisation, visualisation).
+
+This split made the most sense for our team. The phone already has a
+reasonable camera and a decent IMU, and the laptop has the compute budget we
+need. It also means two of us can work on the estimation pipeline offline
+while the third is still recording data.
+
+\textbf{Primary framework:} Python 3.10 with OpenCV (contrib build) for the
+vision and ArUco work, NumPy and SciPy for the state estimation, and GTSAM
+for factor graph optimisation in the later milestones. Matplotlib and Open3D
+handle the plotting.
+
+\textbf{Hardware:} one Android phone (1080p video at 30 fps, accelerometer
+and gyroscope at 100 Hz), one laptop for processing, a 9 by 6 chessboard for
+camera calibration, and 6 to 10 printed ArUco markers of the
+\texttt{DICT\_4X4\_50} dictionary at 150 mm side length.
+
+\section{System design}
+
+\begin{center}
+\includegraphics[width=0.95\linewidth]{system_diagram.png}
+\end{center}
+
+The phone pushes a video file, an IMU log, and a per-frame timestamp file
+to the laptop. The dataset loader lines them up on a common clock. From
+there the pipeline splits in two. The ArUco branch finds the markers in each
+frame and recovers their pose relative to the camera. The visual inertial
+branch runs the odometry. Both feed into a shared landmark map, which keeps
+track of marker positions in the world frame. The map is what the
+visualisation plots against, and it is also what sends corrections back to
+the estimator whenever a marker is re-observed.
+
+\textbf{Coordinate frames:} world (origin at the first anchored marker,
+Z pointing up), body (the IMU), camera (OpenCV convention), and one frame
+per marker. The state we estimate at each keyframe holds position, velocity,
+orientation, and the two IMU biases. A marker observation gives the camera
+to marker transform. If the marker's world pose is known, this fixes the
+camera's pose directly. If the marker is new, we initialise its world pose
+from the current camera estimate and refine it with every later sighting.
+
+\section{Where we are right now}
+
+\begin{center}\small
+\begin{tabular}{@{}cp{7.2cm}p{3.1cm}p{3.3cm}@{}}
+\toprule
+\textbf{M} & \textbf{Target} & \textbf{Status} & \textbf{Evidence} \\
+\midrule
+M1 & Problem formulation, architecture, hardware and software stack, system diagram & Done & System design doc, repo scaffold \\
+M2 & Camera and IMU acquisition, timestamp logging, camera calibration & Code ready, capture pending & \texttt{src/calibration/}, recording guide \\
+M3 & ArUco detection and camera to marker pose estimation & Code ready, waiting on calibration & \texttt{src/detection/aruco\_detector.py} \\
+M4 & Visual or visual inertial odometry (no marker correction) & Planned, week of 10 Nov & \\
+M5 & Marker map, repeated observation, visualisation & Map and plotting modules ready & \texttt{src/mapping/}, \texttt{src/visualization/} \\
+M6 & Drift correction, loop closure, baseline comparison & Planned, week of 24 Nov & \\
+M7 & Final experiments, evaluation, report, demo & Planned, week of 1 Dec & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+We are currently sitting between M2 and M3.
+The Python scaffolding is in place. That means the dataset loader, the
+chessboard calibration script, the ArUco detector with per detection
+reprojection error, the landmark map, an ArUco only baseline estimator, and
+the plotting code are all written and import cleanly.
+
+What we have not done yet is the first real recording. The calibration video
+and the first indoor walk are on the plan for this week, and once they are
+in the folder we can report actual numbers instead of just confirming that
+the code runs.
+
+\section{Plan for the next two weeks}
+
+\begin{enumerate}
+  \item Print the markers, measure where we put them, shoot a chessboard
+    video, and finish the camera calibration. That closes M2 with a real
+    reprojection error.
+  \item Record the first three paths from the handout (a simple walk, a
+    marker loss segment, and a closed loop), and confirm the ArUco detector
+    picks up the markers reliably across the run. That closes M3.
+  \item Write a loosely coupled error state EKF (IMU propagation with
+    visual odometry updates) for M4, then bolt on the ArUco factors for M5.
+\end{enumerate}
+
+\section{Risks we see}
+
+\textbf{The IMU and camera clocks may drift.}
+If their offset is off by even a few tens of milliseconds the VIO will bias.
+We plan to record a sharp tap at the start of each run and refine the
+offset by correlating the gyroscope with the optical flow.
+
+\textbf{Motion blur can break ArUco detection.}
+That is fine for short bursts because the VO can carry the pose in between.
+The whole design treats the markers as corrections, not as a requirement.
+
+\textbf{GTSAM is painful to install on Windows.}
+We are keeping the EKF (pure NumPy) as the primary estimator. GTSAM is a
+nice to have for M6, not a dependency the project rests on.
+
+\bigskip
+\hrule
+\smallskip
+{\small
+\textbf{Repository:} \href{\repourl}{\repourl}\\[0.5ex]
+\textbf{Attestation:} We have selected the Phone and Laptop Hybrid
+architecture and Python with OpenCV as our framework. Both are final for
+the rest of the semester.
+}
+
+\end{document}
