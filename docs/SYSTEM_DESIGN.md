@@ -21,10 +21,10 @@ The markers play four roles in our design:
 
 | Frame | Symbol | Definition |
 |---|---|---|
-| World | `W` | Fixed room frame; origin at the first surveyed ArUco marker's center. X–right, Y–forward, Z–up (right-handed). |
+| World | `W` | Fixed room frame, Z up (gravity = −Z). With a survey: the room frame of `marker_gt.yaml`, fixed by the lowest-ID marker. Without: origin at the first marker seen, X along its outward normal. |
 | Body / IMU | `B` | Phone's IMU frame (as defined by the Android Sensor API). |
 | Camera | `C` | Phone rear camera; Z-forward, X-right, Y-down (OpenCV convention). |
-| Marker `i` | `M_i` | ArUco marker frame; origin at the marker center, Z-out of the marker's face, X-right along the marker, Y-down. |
+| Marker `i` | `M_i` | ArUco marker frame (OpenCV ≥ 4.6): origin at the marker center, X-right, **Y-up**, Z out of the marker face (toward the viewer). For a wall marker facing heading ψ: `R_WM = [(-sinψ, cosψ, 0), (0,0,1), (cosψ, sinψ, 0)]` (columns). |
 
 Rigid transformations are denoted `^A T_B` ∈ SE(3), mapping points in B to A. Known/estimated transforms:
 - `^C T_B` — camera-IMU extrinsic (estimated once via Kalibr-style procedure or assumed from the phone spec).
@@ -148,3 +148,50 @@ Loop closure comes "for free" with ArUco: when a marker that was seen at frame `
 - **Jeel (202301047)** — VIO estimator, graph optimization, drift/loop-closure analysis.
 - **Kanu (202301257)** — Android acquisition workflow, calibration, dataset management.
 - **Meet (202301176)** — ArUco detection + mapping, visualization, evaluation and report.
+
+
+---
+
+## 11. As-built implementation (final)
+
+This section supersedes the plan in §6–7 where they differ.
+
+### 11.1 Front-end (one pass over the video)
+* **ArUco:** `cv2.aruco.ArucoDetector` (DICT_4X4_50, sub-pixel corners) + `solvePnP(IPPE_SQUARE)` → `^C T_M` and its reprojection error.
+* **VO:** Shi–Tomasi corners, pyramidal KLT with forward–backward check (1 px). A keyframe is made at 60 px median displacement or 15 frames. For each keyframe pair we store the normalized correspondences (and a 5-point essential-matrix rotation, used only for calibration).
+
+### 11.2 Camera–IMU calibration (every run)
+* Time offset `t_d`: minimise the trimmed mean of (|Log R_gyro(t1+t_d, t2+t_d)| − |Log R_VO|)² over keyframe pairs, using a grid of 10 ms then 1 ms.
+* Rotation `R_BC`: Kabsch on the rotation vectors `a_B = R_BC a_C`, snapped to the nearest of the 24 axis permutations (accepted if within 10° and the residual is below 2°).
+* Coarse video↔IMU offset for imported phone data: Pearson cross-correlation of the optical-flow speed with the gyro speed (±30 s).
+
+### 11.3 ES-EKF SLAM (`src/estimation/ekf_slam.py`)
+* **Nominal state:** p, v, R_WB, b_a, b_g. Plus one clone (p, R) of the last keyframe body pose, plus an SE(3) state for each non-anchored marker.
+* **Error state:** 15 + 6 + 6·N_L, with right-perturbation rotations.
+* **Propagation:** `a_W = R(f − b_a) + g`, `R ← R·Exp((ω − b_g)dt)`. `F` and `Q` are first-order. The noise densities are inflated for hand-held walking (σ_a = 0.10 m/s²/√Hz, σ_g = 0.005 rad/s/√Hz).
+* **VO update (2-D):** the rotation R_c2c1 is taken from the filter (gyro), and the epipolar constraint `t·(R x1 × x2) = 0` becomes linear in t. We use 2-point RANSAC plus an SVD refinement, with the sign from cheirality. The measurement is the unit direction of motion in the clone camera frame. Its noise is `σ = √(0.5°² + (1.5·σ_rel-rot / parallax)²)`, so it is down-weighted when the parallax is small. This replaces the 5-point essential matrix, which on single-wall views confuses sideways translation with yaw (bas-relief ambiguity: we measured a 7° median and 85° worst-case direction error, vs 0.1° with the known rotation).
+* **Marker update (8-D):** undistorted corner pixels vs. the projection of the 4 corners `^W T_M · obj` through `T_WB · T_BC`. σ = 2 px, χ² gate 60. Jacobians use central finite differences on the error state.
+* **Landmark initialisation:** `^W T_M = T_WB T_BC ^C T_M`. The covariance is `J P Jᵀ + R_init`, with depth-dependent noise and 8° rotation noise.
+* **ZUPT:** v = 0 when the IMU is stationary (0.4 s window: σ(|a|) < 0.15, mean |ω| < 0.08).
+* **Initialisation:** at the first anchored marker. Roll and pitch are refined with gravity if stationary. If the run starts while moving, the initial velocity is a line fit over 0.4 s of marker-derived positions.
+* **Relocalization:** after 6 consecutive frames whose marker updates are all rejected, the pose is reset from the marker and its covariance inflated. A saved map (`--map`) is loaded as anchors for repeat runs.
+
+### 11.4 Pose graph (`src/estimation/pose_graph.py`)
+Nodes are every 3rd frame. The factors are:
+* **Odometry:** the chain of per-frame filter predictions *before* marker updates, so filter jumps are not baked in. Translation σ = `hypot(0.003 + 0.02·|Δp|, σ_v·Δt)` with the filter's velocity σ. Rotation σ = 0.05° + 1%.
+* **Markers:** corner reprojection with σ = 2 px and Huber (k = 3σ) applied to marker factors only.
+* **Gravity:** a body-up prior (σ = 0.02).
+
+The gauge is fixed by the anchors. We solve with `scipy.optimize.least_squares` (TRF, sparse finite-difference Jacobian with an explicit sparsity pattern).
+
+### 11.5 Results (synthetic suite, exact ground truth — `results/experiments.md`)
+Closed loop with a 4.7 s marker-free segment and one anchored marker:
+
+| Method | ATE RMSE |
+|---|---|
+| ArUco-only | 1.70 m |
+| VIO-only | 0.29 m |
+| EKF-SLAM | 0.15 m |
+| Pose graph | **0.07 m** |
+
+With all markers surveyed the pose graph reaches 0.022 m. On the repeat run the filter relocalizes in the saved map 6.5 s after the start (first marker sighting), with 5 cm error at the first fix.

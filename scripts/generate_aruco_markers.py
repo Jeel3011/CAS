@@ -39,16 +39,19 @@ def generate_marker_images(count: int, dict_name: str, pixel_size: int, out_dir:
     return paths
 
 
-def build_pdf(image_paths: list[Path], size_mm: float, pdf_path: Path) -> None:
-    """One marker per page, centered, physical size preserved."""
+def build_pdf(count: int, dict_name: str, size_mm: float, pdf_path: Path) -> None:
+    """One marker per A4 page. The BLACK square (incl. its 1-module black border) is exactly size_mm wide."""
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
+    aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dict_name))
     a4_inch = (8.27, 11.69)
     size_inch = size_mm / 25.4
+    if size_inch > a4_inch[0] - 1.0:
+        raise ValueError(f"{size_mm} mm does not fit on A4 with margins")
     with PdfPages(pdf_path) as pdf:
-        for p in image_paths:
-            img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        for marker_id in range(count):
+            img = cv2.aruco.generateImageMarker(aruco_dict, marker_id, 600)  # black square only
             fig = plt.figure(figsize=a4_inch)
             ax = fig.add_axes([
                 (a4_inch[0] - size_inch) / 2 / a4_inch[0],
@@ -56,10 +59,13 @@ def build_pdf(image_paths: list[Path], size_mm: float, pdf_path: Path) -> None:
                 size_inch / a4_inch[0],
                 size_inch / a4_inch[1],
             ])
-            ax.imshow(img, cmap="gray", interpolation="nearest")
-            ax.set_xticks([])
-            ax.set_yticks([])
-            ax.set_title(f"{p.stem} — print at 100%, measured side = {size_mm:.0f} mm")
+            ax.imshow(img, cmap="gray", interpolation="nearest", vmin=0, vmax=255, aspect="auto")
+            ax.axis("off")  # keep a white quiet zone around the marker
+            fig.text(0.5, 0.5 + size_inch / a4_inch[1] / 2 + 0.03, f"ID {marker_id}  ({dict_name})",
+                     ha="center", fontsize=20)
+            fig.text(0.5, 0.5 - size_inch / a4_inch[1] / 2 - 0.04,
+                     f"Print at 100% (no 'fit to page'). Black square must measure {size_mm:.0f} mm — check with a ruler.",
+                     ha="center", fontsize=10)
             pdf.savefig(fig)
             plt.close(fig)
 
@@ -76,7 +82,7 @@ def main() -> None:
     img_dir = args.out.parent / "markers"
     paths = generate_marker_images(args.count, args.dict, args.pixel_size, img_dir)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    build_pdf(paths, args.size_mm, args.out)
+    build_pdf(args.count, args.dict, args.size_mm, args.out)
     print(f"Wrote {len(paths)} marker PNGs to {img_dir}")
     print(f"Wrote printable PDF to {args.out}  (print at 100%, do NOT 'fit to page')")
 

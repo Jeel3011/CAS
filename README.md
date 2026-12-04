@@ -1,121 +1,100 @@
 # CAS — Visual–Inertial SLAM with Fiducial Landmark Anchors
 
-**IE415: Control of Autonomous Systems — Semester Project**
+**IE415: Control of Autonomous Systems — Semester Project (Group 21)**
 
-Indoor mapping and localization system that fuses smartphone camera + IMU data with ArUco fiducial markers to estimate a user's trajectory and reconstruct the room map.
+An Android phone records camera video and IMU data (accelerometer + gyroscope) while a person walks through a room with ArUco markers on the walls. The laptop then estimates the phone's trajectory, builds a map of the markers, and evaluates how accurate both are.
 
 ## Team
 - 202301047 — Jeel Thummar
 - 202301257 — Kanu Bhadarka
 - 202301176 — Meet Barasara
 
-## Architecture (locked)
-**Phone–Laptop Hybrid.** Android phone records synchronized RGB video + IMU; laptop runs the SLAM pipeline.
+## Architecture: phone–laptop hybrid
 
 ```
-Android phone (sensing)                Laptop (processing)
-----------------------                 --------------------
-camera (30 fps, 1080p)       -->       dataset loader
-IMU (accel + gyro, 100 Hz)   -->       camera calibration
-timestamps.csv               -->       ArUco detection + pose
-MP4 video                    -->       visual-inertial estimator
-                                       factor-graph optimization
-                                       trajectory + map visualization
+Android phone (sensing)            Laptop (processing)  — src/pipeline.py
+-----------------------            ------------------------------------------------------------
+camera video (30 fps)   ──┐        1. front-end   ArUco detection + pose (IPPE) │ KLT visual odometry
+IMU 100 Hz (Sensor      ──┼─────►  2. calibration camera–IMU time offset + rotation (gyro vs VO)
+  Logger app)             │        3. estimators  ArUco-only │ VIO-only │ EKF-SLAM │ pose graph
+timestamps              ──┘        4. evaluation  ATE, drift, marker-map error, loop closures, plots
+                                   UI: Streamlit app (capture · dataset · calibration · process · results)
 ```
 
-## Project Structure
-```
-CAS/
-├── README.md
-├── requirements.txt
-├── Project.pdf                 # original handout
-├── docs/
-│   ├── MID_EVAL_FORM_ANSWERS.md     # form text to submit today
-│   ├── SYSTEM_DESIGN.md             # M1 deliverable
-│   └── ANDROID_RECORDING.md         # phone-side capture instructions
-├── src/
-│   ├── acquisition/            # dataset I/O, sync
-│   ├── calibration/            # camera intrinsics calibration
-│   ├── detection/              # ArUco detection + pose
-│   ├── estimation/             # VO / VIO
-│   ├── mapping/                # landmark map construction
-│   ├── visualization/          # trajectory + map plotting
-│   └── utils/                  # math, transforms, config
-├── scripts/
-│   ├── generate_aruco_markers.py    # prints a PDF of marker IDs
-│   ├── calibrate_camera.py          # runs chessboard calibration
-│   └── run_pipeline.py              # end-to-end pipeline
-├── data/
-│   ├── calibration/            # chessboard captures + intrinsics.yaml
-│   ├── raw/                    # per-run folders: video.mp4, imu.csv, timestamps.csv
-│   └── processed/              # intermediate outputs
-├── tests/
-├── notebooks/
-└── results/                    # trajectories, maps, figures, metrics
-```
+### What the estimator does
+- **Error-state EKF** ([src/estimation/ekf_slam.py](src/estimation/ekf_slam.py)). It runs in a 15-D error state `[δp δv δθ δb_a δb_g]`, plus a stochastic clone of the last keyframe pose and one SE(3) state per mapped marker.
+  - **IMU propagation:** strapdown integration of gyro and accelerometer.
+  - **VO update:** gives the unit translation direction between keyframes. It is solved with the filter's gyro rotation, which avoids the planar-scene (bas-relief) ambiguity of the 5-point method.
+  - **ArUco update:** tightly coupled reprojection of the 4 marker corners (8-D, pixel noise).
+  - **Markers as landmarks:** unseen markers are initialised as `^W T_M = ^W T_C · ^C T_M` (Jacobian-propagated covariance) and refined on every later sighting.
+  - **Loop closure:** re-observing a marker after a gap is a loop closure.
+  - **ZUPT and relocalization:** a zero-velocity update applies when the phone is stationary. The filter relocalizes from a marker if it disagrees with the map for several frames.
+- **Pose-graph smoother** ([src/estimation/pose_graph.py](src/estimation/pose_graph.py)) uses SciPy sparse least squares over all keyframe poses and marker poses.
+  - Odometry factors come from the filter's pre-marker predictions, weighted by the filter's velocity uncertainty.
+  - Marker factors are corner reprojections with a Huber loss, plus gravity (roll/pitch) priors.
+  - It corrects *past* poses at loop closures, which a filter cannot.
+- **Camera–IMU calibration** ([src/calibration/cam_imu_calibration.py](src/calibration/cam_imu_calibration.py)) runs on every recording. The time offset comes from matching gyro and VO rotation angles. The rotation R_BC comes from a Kabsch fit of rotation vectors, snapped to the nearest axis permutation.
+- **Baselines:** ArUco-only (pose only when a mapped marker is visible) and VIO-only (markers used only to initialise).
+
+### Implemented vs. reused
+| Component | Status |
+|---|---|
+| ArUco detection, PnP (IPPE), KLT, Shi–Tomasi, 5-point essential matrix, chessboard calibration | OpenCV (reused) |
+| Sparse nonlinear least squares solver | SciPy (reused) |
+| ES-EKF SLAM, known-rotation translation-direction VO, landmark initialisation, gating, relocalization | implemented |
+| Pose-graph formulation (factors, weighting, robust loss, gauge) | implemented |
+| Camera–IMU time-offset + rotation calibration, video↔IMU coarse sync | implemented |
+| Synthetic room/IMU/ground-truth generator, metrics, experiment runner, UI | implemented |
 
 ## Setup
-
-### Prerequisites
-- Python 3.10+
-- pip
-- (Optional) virtualenv / conda
-
-### Install
 ```bash
 pip install -r requirements.txt
+python -c "import cv2; print(cv2.__version__, hasattr(cv2, 'aruco'))"   # must print True
+python -m pytest tests/ -q
 ```
 
-### Verify OpenCV ArUco is available
+## Quickstart (synthetic data, no phone needed)
 ```bash
-python -c "import cv2; print(cv2.__version__); print(hasattr(cv2, 'aruco'))"
-```
-Must print `True`. If not, install `opencv-contrib-python` (not plain `opencv-python`).
-
-## Quickstart
-
-### 1. Print markers
-```bash
-python scripts/generate_aruco_markers.py --count 10 --size-mm 150 --out data/markers.pdf
-```
-Print on A4, mount on walls, record each marker's measured world position in `data/raw/<run>/marker_gt.yaml`.
-
-### 2. Calibrate the phone camera
-Record a video of a chessboard from many angles, extract frames, then:
-```bash
-python scripts/calibrate_camera.py \
-    --images data/calibration/frames/ \
-    --pattern 9x6 --square-mm 25 \
-    --out data/calibration/intrinsics.yaml
-```
-See `docs/ANDROID_RECORDING.md` for the full capture procedure.
-
-### 3. Record a run
-Use any Android app that saves MP4 + a CSV of accelerometer and gyroscope samples with timestamps (e.g., `Physics Toolbox Sensor Suite`, `SensorLogger`, or `IMU+`). Put outputs in `data/raw/<run_name>/`:
-```
-video.mp4
-imu.csv           # ts_ns, ax, ay, az, gx, gy, gz
-timestamps.csv    # frame_idx, ts_ns   (one row per video frame)
+python -m src.acquisition.synthetic --scenario loop      # renders data/raw/sim_loop (video, IMU, ground truth)
+python scripts/run_pipeline.py --run data/raw/sim_loop
+python scripts/run_experiments.py                        # all handout experiments -> results/experiments.md
+streamlit run app/streamlit_app.py                       # the interface
 ```
 
-### 4. Run the pipeline
-```bash
-python scripts/run_pipeline.py --run data/raw/<run_name> --intrinsics data/calibration/intrinsics.yaml
+## Real recording workflow
+1. **Markers:** `python scripts/generate_aruco_markers.py --count 8 --size-mm 150 --out data/markers.pdf`. Print at 100%, check that the black square is 150 mm, and stick the markers on the walls. Measure their positions into `marker_gt.yaml` (see [docs/ANDROID_RECORDING.md](docs/ANDROID_RECORDING.md)).
+2. **Calibrate the camera** at the same resolution as the walk videos:
+   `python scripts/calibrate_camera.py --video chess.mp4 --pattern 9x6 --square-mm 25 --out data/calibration/intrinsics.yaml`
+3. **Record:** use Sensor Logger (IMU) and the phone camera (video). Stand still for 2 s, twist the phone sharply 2–3 times, then walk.
+4. **Import:** `python -m src.acquisition.normalize_sensor_logger --in export.zip --video VID.mp4 --out data/raw/run_01`
+   This aligns video and IMU automatically. Then copy `marker_gt.yaml` into the run folder.
+5. **Process:** `python scripts/run_pipeline.py --run data/raw/run_01`, or use the app.
+6. **Repeat run (relocalization):** `python scripts/run_pipeline.py --run data/raw/run_02 --map results/run_01/landmark_map.yaml`
+
+Live marker preview and recording from a webcam or phone stream: `python scripts/live_capture.py --source 0`.
+
+## Project structure
 ```
-Outputs land in `results/<run_name>/`.
+src/acquisition/    dataset loader, Sensor Logger importer, synthetic generator
+src/calibration/    chessboard intrinsics, camera–IMU time offset + rotation
+src/detection/      ArUco detection + per-marker pose
+src/estimation/     visual_odometry, ekf_slam, pose_graph, aruco_only_estimator
+src/mapping/        landmark map (save/load for relocalization), surveyed-marker poses
+src/evaluation/     metrics (ATE, drift, marker map error, detection stats)
+src/visualization/  trajectory / map / error / uncertainty plots
+src/pipeline.py     end-to-end orchestration
+app/                Streamlit interface
+scripts/            run_pipeline, run_experiments, calibrate_camera, generate_aruco_markers, live_capture
+docs/               system design, recording guide, demo guide
+```
 
 ## Milestones
 | M | Outcome | Status |
 |---|---|---|
 | M1 | Architecture + system diagram | Done |
-| M2 | Acquisition + calibration | In progress |
-| M3 | ArUco detection + pose | In progress |
-| M4 | VO / VIO trajectory | Planned |
-| M5 | Landmark map + visualization | Planned |
-| M6 | Drift correction, loop closure, baseline | Planned |
-| M7 | Final experiments + report + demo | Planned |
-
-See `docs/SYSTEM_DESIGN.md` for the full design document.
-
-## License
-Course project — IE415, Autumn 2025.
+| M2 | Acquisition, sync, calibration | Done (code + auto sync); real capture: see the demo guide |
+| M3 | ArUco detection + pose | Done |
+| M4 | VO / VIO trajectory | Done (ES-EKF VIO) |
+| M5 | Landmark map + visualization | Done (EKF-SLAM, app) |
+| M6 | Drift correction, loop closure, relocalization, baselines | Done (pose graph, map reuse) |
+| M7 | Experiments + report + demo | Synthetic suite done; real runs: [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md) |

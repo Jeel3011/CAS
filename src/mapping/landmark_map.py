@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from src.utils.transforms import compose, invert_T, make_T, rot_to_rvec, rvec_to_rot
+from src.utils.transforms import compose, invert_T, make_T, rot_to_rvec, rvec_to_rot, wall_marker_rotation
 
 
 @dataclass
@@ -88,13 +88,29 @@ class LandmarkMap:
         return m
 
     @staticmethod
-    def from_marker_gt(marker_gt_yaml: dict) -> "LandmarkMap":
-        """Build an anchored map from docs/ANDROID_RECORDING.md-style marker_gt.yaml."""
+    def from_marker_gt(marker_gt_yaml: dict, anchor_ids: list[int] | None = None) -> "LandmarkMap":
+        """Build an anchored map from a marker_gt.yaml (see docs/ANDROID_RECORDING.md).
+
+        Markers are assumed wall-mounted (vertical); ``yaw_deg`` is the heading of
+        the marker's outward face normal in the world XY plane (world Z up).
+        ``anchor_ids`` restricts which surveyed markers are used as anchors
+        (None = all of them).
+        """
         m = LandmarkMap()
-        for mid, entry in marker_gt_yaml.get("markers", {}).items():
-            yaw = np.deg2rad(float(entry.get("yaw_deg", 0.0)))
-            c, s = np.cos(yaw), np.sin(yaw)
-            R = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
-            t = np.array([float(entry["x"]), float(entry["y"]), float(entry["z"])])
-            m.set_anchor(int(mid), make_T(R, t))
+        for mid, T in marker_gt_poses(marker_gt_yaml).items():
+            if anchor_ids is None or mid in anchor_ids:
+                m.set_anchor(mid, T)
         return m
+
+
+def marker_gt_poses(marker_gt_yaml: dict) -> dict[int, np.ndarray]:
+    """Surveyed world poses ^W T_Mi of the markers listed in marker_gt.yaml."""
+    out = {}
+    for mid, entry in (marker_gt_yaml or {}).get("markers", {}).items():
+        if "T" in entry:
+            out[int(mid)] = np.array(entry["T"], dtype=float)
+            continue
+        R = wall_marker_rotation(float(entry.get("yaw_deg", 0.0)))
+        t = np.array([float(entry["x"]), float(entry["y"]), float(entry["z"])])
+        out[int(mid)] = make_T(R, t)
+    return out

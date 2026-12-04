@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""End-to-end pipeline: load a run, detect ArUco markers, estimate the camera
-trajectory, build/update the landmark map, and dump trajectory + plots.
+"""End-to-end pipeline on one run: ArUco detection + VO front-end, camera–IMU
+calibration, four estimators (ArUco-only, VIO-only, EKF-SLAM, pose graph),
+evaluation and plots.
 
 Usage:
-    python scripts/run_pipeline.py \
-        --run data/raw/run_01 \
-        --intrinsics data/calibration/intrinsics.yaml \
-        --marker-size-mm 150
+    python scripts/run_pipeline.py --run data/raw/sim_loop
+    python scripts/run_pipeline.py --run data/raw/run_01 --intrinsics data/calibration/intrinsics.yaml
+    # relocalization against a map built by an earlier run:
+    python scripts/run_pipeline.py --run data/raw/sim_repeat --map results/sim_loop/landmark_map.yaml
 
-Outputs land under results/<run_name>/.
+Outputs land in results/<run_name>/ (summary.json, trajectory_*.csv, *.png, landmark_map.yaml).
 """
 from __future__ import annotations
 
@@ -16,82 +17,71 @@ import argparse
 import sys
 from pathlib import Path
 
-import numpy as np
-from tqdm import tqdm
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.acquisition.dataset import load_run
-from src.calibration.camera_calibration import Intrinsics
-from src.detection.aruco_detector import ArucoDetector
-from src.estimation.aruco_only_estimator import ArucoOnlyEstimator
-from src.mapping.landmark_map import LandmarkMap
-from src.visualization.plot_trajectory import plot_top_down, plot_3d
+from src.pipeline import METHODS, PipelineConfig, process_run  # noqa: E402
+
+
+def print_summary(s: dict) -> None:
+    det = s["detection"]
+    print(f"\n=== {s['run']}  ({s['frames_processed']} frames, {s['duration_s']:.1f} s) ===")
+    print(f"Front-end: {s['frontend']['fps']:.1f} fps, VO keyframes {s['frontend']['vo_keyframes']}, "
+          f"detection rate {det['detection_rate_pct']:.1f}%, markers seen {sorted(map(int, det['detections_per_id']))}")
+    c = s["calibration"]
+    print(f"Cam–IMU: {c['R_bc_source']}, time offset {c['time_offset_s'] * 1000:.0f} ms"
+          + (f" (auto residual {c['auto']['residual_deg']:.2f} deg, {c['auto']['n_pairs']} pairs)" if c.get("auto") else ""))
+    print(f"World frame: {s['anchor_mode']}")
+    hdr = f"{'method':34s} {'ATE[m]':>8s} {'noMk[m]':>8s} {'end[m]':>8s} {'drift%':>7s} {'rot[deg]':>8s} {'map[m]':>8s} {'gap[m]':>7s}"
+    print(hdr)
+    print("-" * len(hdr))
+    for name, m in s["methods"].items():
+        def f(k, src=m):
+            v = src.get(k)
+            return f"{v:8.3f}" if isinstance(v, (int, float)) else f"{'-':>8s}"
+        mm = m.get("marker_map", {})
+        print(f"{m['label']:34s} {f('ate_rmse_m')} {f('ate_rmse_no_marker_m')} {f('endpoint_err_m')} "
+              f"{f('drift_pct_of_path')[1:]} {f('rot_rmse_deg')} {f('pos_rmse_m', mm)} {f('start_end_gap_m')[1:]}")
+    slam = s["methods"].get("ekf_slam", {})
+    for ev in slam.get("loop_events", []):
+        print(f"  loop closure: marker {ev['marker_id']} after {ev['gap_s']:.1f}s gap at t={ev['t']:.1f}s — "
+              f"error {ev['error_before_m']:.3f} m -> {ev['error_after_m']:.3f} m")
+    if slam.get("reloc_events_s"):
+        print(f"  relocalization resets at t = {[round(x, 1) for x in slam['reloc_events_s']]}")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", type=Path, required=True)
-    ap.add_argument("--intrinsics", type=Path, required=True)
-    ap.add_argument("--marker-size-mm", type=float, default=150.0)
+    ap.add_argument("--intrinsics", type=Path, default=None)
+    ap.add_argument("--marker-size-mm", type=float, default=None)
     ap.add_argument("--dict", default="DICT_4X4_50")
+    ap.add_argument("--anchors", choices=["first", "all", "none"], default="first",
+                    help="which surveyed markers (marker_gt.yaml) fix the world frame; the rest are estimated")
+    ap.add_argument("--map", type=Path, default=None, help="relocalize against this saved landmark_map.yaml")
+    ap.add_argument("--cam-imu", default="auto", choices=["auto", "portrait", "landscape_left", "landscape_right"])
+    ap.add_argument("--time-offset", default="auto", help="'auto' or seconds (imu_time = cam_time + offset)")
+    ap.add_argument("--stride", type=int, default=1, help="process every Nth video frame")
+    ap.add_argument("--methods", default=",".join(METHODS))
+    ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
 
-    out_dir = args.out or (Path("results") / args.run.name)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = PipelineConfig(
+        marker_size_m=args.marker_size_mm / 1000 if args.marker_size_mm else None,
+        dictionary=args.dict, anchors=args.anchors, map_path=str(args.map) if args.map else None,
+        cam_imu=args.cam_imu, time_offset=args.time_offset if args.time_offset == "auto" else float(args.time_offset),
+        frame_stride=args.stride, methods=tuple(args.methods.split(",")), use_cache=not args.no_cache)
 
-    print(f"Loading run from {args.run} ...")
-    run = load_run(args.run)
-    intr = Intrinsics.load(args.intrinsics)
+    last = {"stage": None}
 
-    # Seed the landmark map with any surveyed markers, else start empty.
-    if run.marker_gt:
-        lm_map = LandmarkMap.from_marker_gt(run.marker_gt)
-        print(f"  seeded landmark map with {len(lm_map.anchors)} anchor markers")
-    else:
-        lm_map = LandmarkMap()
-        print("  no marker_gt.yaml — first-seen marker will anchor the world")
+    def progress(stage: str, frac: float) -> None:
+        if stage != last["stage"]:
+            print(f"[{stage}]", flush=True)
+            last["stage"] = stage
 
-    detector = ArucoDetector(intr, marker_length_m=args.marker_size_mm * 1e-3, dict_name=args.dict)
-    estimator = ArucoOnlyEstimator(lm_map)
-
-    poses: list[np.ndarray] = []
-    sources: list[str] = []
-    detections_log: list[dict] = []
-
-    print(f"Processing {len(run.frame_timestamps_ns)} frames ...")
-    for frame_idx, frame in tqdm(run.frames(), total=len(run.frame_timestamps_ns)):
-        dets = detector.detect_frame(frame, frame_idx)
-        est = estimator.step(frame_idx, dets)
-        poses.append(est.T_world_cam)
-        sources.append(est.source)
-        detections_log.append({
-            "frame": frame_idx,
-            "markers": [int(d.marker_id) for d in dets],
-            "source": est.source,
-        })
-
-    traj_xyz = np.array([T[:3, 3] for T in poses])
-    np.save(out_dir / "trajectory_xyz.npy", traj_xyz)
-    np.save(out_dir / "trajectory_T.npy", np.stack(poses))
-
-    with open(out_dir / "sources.txt", "w") as f:
-        for s in sources:
-            f.write(s + "\n")
-
-    lm_map.save(out_dir / "landmark_map.yaml")
-
-    plot_top_down(traj_xyz, lm_map.as_positions(), title=f"{args.run.name} — top-down",
-                  out_path=out_dir / "trajectory_topdown.png")
-    plot_3d(traj_xyz, lm_map.as_positions(), title=f"{args.run.name} — 3D",
-            out_path=out_dir / "trajectory_3d.png")
-
-    n_with_marker = sum(1 for s in sources if s != "hold")
-    print(f"\nFrames with marker constraint: {n_with_marker}/{len(sources)} "
-          f"({100 * n_with_marker / max(len(sources), 1):.1f}%)")
-    print(f"Landmarks in final map:       {len(lm_map.landmarks)}")
-    print(f"Outputs written to:           {out_dir}/")
+    summary = process_run(args.run, args.out, args.intrinsics, cfg, progress)
+    print_summary(summary)
+    print(f"\nOutputs: {args.out or Path('results') / args.run.name}/")
 
 
 if __name__ == "__main__":
