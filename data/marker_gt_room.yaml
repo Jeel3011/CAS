@@ -1,0 +1,15 @@
+# Hostel room survey, 2026-12-06 (tape measure). Origin = floor corner under the desk, left of marker 0.
+# User's tape coordinates (x along the marker-0 wall, y height, z into the room) are mapped to a
+# right-handed world frame: X = tape z (into room), Y = tape x (along marker-0 wall), Z = height (up).
+# Walls: X=0 (markers 0,1), Y=2.85 (markers 2,3,4), X=5.20 (markers 5,6); the Y=0 wall has cupboards, no markers.
+marker_size_m: 0.144   # measured black square, 14.4 cm
+dictionary: DICT_4X4_50
+convention: yaw_deg = heading of the marker's outward face normal; world Z up
+markers:
+  0: {x: 0.000, y: 0.375, z: 1.50, yaw_deg: 0.0}
+  1: {x: 0.000, y: 1.500, z: 1.50, yaw_deg: 0.0}
+  2: {x: 0.800, y: 2.850, z: 1.50, yaw_deg: -90.0}
+  3: {x: 2.000, y: 2.850, z: 1.50, yaw_deg: -90.0}
+  4: {x: 3.450, y: 2.850, z: 1.50, yaw_deg: -90.0}
+  5: {x: 5.200, y: 2.050, z: 1.50, yaw_deg: 180.0}
+  6: {x: 5.200, y: 0.750, z: 1.50, yaw_deg: 180.0}

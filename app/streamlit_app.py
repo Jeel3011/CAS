@@ -493,13 +493,33 @@ elif page == "Results":
 # =========================================================================== Experiments
 elif page == "Experiments":
     st.header("6 · Experiments")
-    st.write("Run `python scripts/run_experiments.py` (adds real runs with `--real data/raw/<run>`).")
-    p = RESULTS / "experiments.md"
-    if p.exists():
-        st.markdown(p.read_text())
-    else:
-        st.info("No experiment table yet.")
-    if st.button("Run synthetic experiment suite now"):
+    tab_real, tab_sim = st.tabs(["Real phone runs (vs. room survey)", "Synthetic suite (exact ground truth)"])
+    with tab_real:
+        st.write("`python scripts/evaluate_real.py` scores E1–E5 against the tape survey in `data/marker_gt_room.yaml`.")
+        ev = RESULTS / "real_eval"
+        if (ev / "real_eval.md").exists():
+            for img in ("rmse_by_experiment.png", "error_vs_time.png", "e3_map_vs_survey.png"):
+                if (ev / img).exists():
+                    st.image(str(ev / img), width="stretch")
+            st.markdown((ev / "real_eval.md").read_text())
+        else:
+            st.info("No real-data evaluation yet.")
+        if st.button("Re-run real-data evaluation"):
+            import subprocess
+
+            with st.spinner("Evaluating ..."):
+                r = subprocess.run([sys.executable, str(ROOT / "scripts" / "evaluate_real.py")], capture_output=True,
+                                   text=True, cwd=ROOT)
+            st.code(r.stderr[-2000:] or "done")
+            st.rerun()
+    with tab_sim:
+        st.write("Run `python scripts/run_experiments.py` (adds real runs with `--real data/raw/<run>`).")
+        p = RESULTS / "experiments.md"
+        if p.exists():
+            st.markdown(p.read_text())
+        else:
+            st.info("No experiment table yet.")
+    if tab_sim and st.button("Run synthetic experiment suite now"):
         import subprocess
 
         with st.spinner("Running (≈1–2 min) ..."):

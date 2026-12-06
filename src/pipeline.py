@@ -54,6 +54,7 @@ class PipelineConfig:
     cam_imu: str = "auto"                 # auto | portrait | landscape_left | landscape_right
     time_offset: str | float = "auto"     # auto | seconds (imu_time = cam_time + offset)
     frame_stride: int = 1
+    marker_ids: tuple | None = None       # accepted marker IDs; None -> IDs in marker_gt.yaml (else all)
     methods: tuple = METHODS
     save_frames_every: int = 5
     use_cache: bool = True
@@ -204,12 +205,15 @@ def run_ekf(fe: FrontendResult, imu_t, acc, gyr, K, dist, T_bc, marker_size, anc
             if fe.detections[k]:
                 jj = int(np.clip(np.searchsorted(imu_t, tk), 0, len(imu_t) - 1))
                 stationary = bool(still[jj])
-                f_mean = None
                 v_init = None
-                if stationary:
-                    w = (imu_t > tk - 0.25) & (imu_t < tk + 0.25)
-                    f_mean = acc[w].mean(axis=0) if w.any() else None
-                elif ekf.anchors:
+                # Gravity direction for roll/pitch. A hand-held phone is rarely 'stationary' by the
+                # ZUPT test, but the mean specific force over ~1 s is still dominated by gravity and
+                # is far more accurate than the tilt of a single marker PnP (a few degrees of tilt
+                # error leaks ~0.5 m/s² of gravity into the velocity).
+                hw = 0.25 if stationary else 0.5
+                w = (imu_t > tk - hw) & (imu_t < tk + hw)
+                f_mean = acc[w].mean(axis=0) if w.any() else None
+                if not stationary and ekf.anchors:
                     # Started while moving: wait ~0.4 s of marker fixes and fit the initial velocity.
                     T_ref = ekf.reference_camera_pose(fe.detections[k])
                     if T_ref is None:
@@ -235,6 +239,9 @@ def run_ekf(fe: FrontendResult, imu_t, acc, gyr, K, dist, T_bc, marker_size, anc
         kf = fe.vo_kfs.get(k)
         if kf is not None:
             ekf.update_vo(kf)
+        if k > 0 and np.isfinite(t_f[k - 1]):
+            ekf.update_speed_prior(float(t_f[k] - t_f[k - 1]))
+        ekf.update_speed_limit()
         T_prior[k] = ekf.T_wb()
         used[k] = ekf.update_markers(fe.detections[k]) > 0
         jj = min(max(j - 1, 0), len(still) - 1)
@@ -334,6 +341,11 @@ def process_run(run_dir: Path, out_dir: Path | None = None, intrinsics_path: Pat
     # ---- stage 1
     say("front-end: detection + VO", 0.0)
     fe = run_frontend(run, intr, marker_size, cfg, out_dir, progress)
+    # Reject IDs that are not part of the installed marker set: posters and printed text
+    # occasionally decode as a valid 4x4 ID (seen: 17, 37), and a phantom landmark drags the map.
+    allowed = set(cfg.marker_ids) if cfg.marker_ids else (set(gt_markers) or None)
+    if allowed is not None:
+        fe.detections = [[d for d in ds if d.marker_id in allowed] for ds in fe.detections]
     t0 = run.frame_timestamps_ns[0]
     imu_t = (run.imu.time_ns.to_numpy() - t0) / 1e9
     acc = run.imu[["ax", "ay", "az"]].to_numpy(float)

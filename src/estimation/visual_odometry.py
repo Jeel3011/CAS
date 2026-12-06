@@ -81,6 +81,7 @@ class VisualOdometry:
             self.prev_gray = gray
             self.pts_cur = self._detect(gray, None)
             self.pts_kf = self.pts_cur.copy()
+            self.n_at_kf = len(self.pts_cur)
             self.kf_idx = frame_idx
             return None
 
@@ -99,7 +100,10 @@ class VisualOdometry:
 
         disp = np.median(np.linalg.norm(self.pts_cur - self.pts_kf, axis=1)) if len(self.pts_cur) else 0.0
         need_kf = (disp > self.kf_parallax_px or frame_idx - self.kf_idx >= self.kf_max_frames
-                   or len(self.pts_cur) < 0.35 * self.max_features)
+                   # re-key when tracks are being lost, relative to what the keyframe started with:
+                   # texture-poor walls only yield ~100 corners, and an absolute threshold
+                   # (35 % of max_features) then forced a keyframe on every frame (~1 cm baselines).
+                   or len(self.pts_cur) < max(30, 0.5 * getattr(self, "n_at_kf", self.max_features)))
         if not need_kf:
             return None
 
@@ -108,6 +112,7 @@ class VisualOdometry:
         new = self._detect(gray, self.pts_cur)
         self.pts_cur = np.vstack([self.pts_cur, new]).astype(np.float32)
         self.pts_kf = self.pts_cur.copy()
+        self.n_at_kf = len(self.pts_cur)
         self.kf_idx = frame_idx
         return result
 

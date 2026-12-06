@@ -31,3 +31,8 @@ results/*/
 # Generated marker PDFs
 data/markers.pdf
 data/markers/*.png
+
+# Walk / room videos: too large for GitHub (submitted separately as the dataset zip)
+recording/**/*.mp4
+recording/**/*.MOV
+room vid./

@@ -62,6 +62,21 @@ class EKFConfig:
     min_marker_px: float = 16.0    # ignore markers whose side is smaller than this (px)
     max_marker_dist: float = 5.0
     loop_gap_s: float = 3.0        # a re-sighting after this long counts as a loop closure
+    # Pedestrian motion constraint (state-constraint projection, applied only when violated):
+    # a hand-held phone carried by a walking person moves < ~1.5 m/s horizontally and < ~0.3 m/s
+    # vertically. Monocular VO only gives the *direction* of motion, so without markers the speed
+    # is set by double-integrating a consumer accelerometer and runs away; this bounds it without
+    # biasing normal walking (inactive below the limits).
+    use_speed_limit: bool = True
+    max_speed_h: float = 1.5       # m/s
+    max_speed_v: float = 0.3       # m/s
+    speed_limit_sigma: float = 0.1 # m/s
+    # Pedestrian velocity prior (Ornstein–Uhlenbeck-style): with no marker or VO information the
+    # velocity relaxes toward 0 with time constant tau, i.e. v ~ N(0, sigma²) on a time scale of
+    # tau. Equivalent to a zero-velocity pseudo-measurement with noise sigma·sqrt(tau/dt) per step.
+    use_speed_prior: bool = True
+    speed_prior_sigma: float = 0.7  # m/s, typical hand-held walking speed spread
+    speed_prior_tau: float = 2.0    # s
 
 
 @dataclass
@@ -417,6 +432,30 @@ class EKFSlam:
             return False
         ok, _ = self._update(lambda d: -(self.v + d), np.arange(3, 6), np.full(3, self.cfg.zupt_sigma), 50.0)
         self.stats["zupt"] += int(ok)
+        return ok
+
+    def update_speed_prior(self, dt: float) -> bool:
+        c = self.cfg
+        if not c.use_speed_prior or dt <= 0:
+            return False
+        sig = c.speed_prior_sigma * np.sqrt(c.speed_prior_tau / dt)
+        ok, _ = self._update(lambda d: -(self.v + d), np.arange(3, 6), np.full(3, sig), None)
+        return ok
+
+    def update_speed_limit(self) -> bool:
+        c = self.cfg
+        if not c.use_speed_limit:
+            return False
+        z = self.v.copy()
+        vh = float(np.linalg.norm(self.v[:2]))
+        if vh > c.max_speed_h:
+            z[:2] *= c.max_speed_h / vh
+        if abs(self.v[2]) > c.max_speed_v:
+            z[2] = np.sign(self.v[2]) * c.max_speed_v
+        if np.allclose(z, self.v):
+            return False
+        ok, _ = self._update(lambda d: z - (self.v + d), np.arange(3, 6), np.full(3, c.speed_limit_sigma), None)
+        self.stats["speed_limit"] = self.stats.get("speed_limit", 0) + int(ok)
         return ok
 
     def position_sigma(self) -> np.ndarray:

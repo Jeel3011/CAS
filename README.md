@@ -62,16 +62,29 @@ streamlit run app/streamlit_app.py                       # the interface
 ```
 
 ## Real recording workflow
-1. **Markers:** `python scripts/generate_aruco_markers.py --count 8 --size-mm 150 --out data/markers.pdf`. Print at 100%, check that the black square is 150 mm, and stick the markers on the walls. Measure their positions into `marker_gt.yaml` (see [docs/ANDROID_RECORDING.md](docs/ANDROID_RECORDING.md)).
-2. **Calibrate the camera** at the same resolution as the walk videos:
-   `python scripts/calibrate_camera.py --video chess.mp4 --pattern 9x6 --square-mm 25 --out data/calibration/intrinsics.yaml`
-3. **Record:** use Sensor Logger (IMU) and the phone camera (video). Stand still for 2 s, twist the phone sharply 2–3 times, then walk.
-4. **Import:** `python -m src.acquisition.normalize_sensor_logger --in export.zip --video VID.mp4 --out data/raw/run_01`
-   This aligns video and IMU automatically. Then copy `marker_gt.yaml` into the run folder.
+1. **Markers:** `markers/ArUco_markers_ID0-6_15cm.pdf` (IDs 0–6, DICT_4X4_50). Print at 100% and **measure** the black square, then stick the markers on the walls. Our printout measured 144 mm. Measure the marker centres into a `marker_gt.yaml`: ours is [data/marker_gt_room.yaml](data/marker_gt_room.yaml), and the convention is in [docs/ANDROID_RECORDING.md](docs/ANDROID_RECORDING.md).
+2. **Calibrate the camera** at the same resolution as the walk videos. For an A4 board of 9×6 *squares*, use OpenCV `8x5` inner corners and the **measured** square size:
+   `python scripts/calibrate_camera.py --video chess.mp4 --pattern 8x5 --square-mm 28 --out data/calibration/intrinsics.yaml`
+3. **Record:** use Sensor Logger (IMU) and the stock camera app (1080p30 landscape, stabilisation off). Start Sensor Logger first, stand still for 2–3 s, then walk about 1.5 m from the walls.
+4. **Import:** `python -m src.acquisition.normalize_sensor_logger --in export.zip --video VID.mp4 --out data/raw/run_01 --offset-s <s>`
+   - The offset is about (video file-name time − Sensor Logger start time) + 1 s.
+   - Check it with the VO-vs-gyro scan; automatic correlation can lock onto a wrong peak.
+   - Then copy `marker_gt.yaml` into the run folder. Detections are then filtered to its IDs; you can also give `--ids 0-6`.
 5. **Process:** `python scripts/run_pipeline.py --run data/raw/run_01`, or use the app.
 6. **Repeat run (relocalization):** `python scripts/run_pipeline.py --run data/raw/run_02 --map results/run_01/landmark_map.yaml`
 
 Live marker preview and recording from a webcam or phone stream: `python scripts/live_capture.py --source 0`.
+
+## Final results and deliverables
+- **Real-data evaluation** against the tape survey: `python scripts/evaluate_real.py` writes `results/real_eval/` (tables, figures). A copy is in [docs/real_eval.md](docs/real_eval.md).
+  - Markers cut VIO-only error 3–10× (E1: 2.25 m → 0.37 m).
+  - After 19 s without markers, the pose graph re-acquires the map with 0.16 m error, against 8.5 m for the EKF and 19 m for VIO.
+  - The repeat run relocalizes at frame 0 and agrees with the stored map to 7.6 cm.
+- **Synthetic suite** (exact ground truth): `python scripts/run_experiments.py` writes `results/experiments.md`. Closed-loop ATE: VIO 0.24 m, EKF 0.11 m, pose graph 0.057 m.
+- **Technical report:** [docs/final_report.md](docs/final_report.md). `python scripts/build_report.py` renders it to `docs/final_report.pdf`; this needs Chrome and network access for KaTeX.
+- **System design document:** [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md). §11 is the as-built design and §12 covers the real room, recordings and results.
+- **Dataset:** [docs/DATASET.md](docs/DATASET.md).
+- **Demo and demo-video script:** [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md).
 
 ## Project structure
 ```
@@ -84,17 +97,17 @@ src/evaluation/     metrics (ATE, drift, marker map error, detection stats)
 src/visualization/  trajectory / map / error / uncertainty plots
 src/pipeline.py     end-to-end orchestration
 app/                Streamlit interface
-scripts/            run_pipeline, run_experiments, calibrate_camera, generate_aruco_markers, live_capture
-docs/               system design, recording guide, demo guide
+scripts/            run_pipeline, run_experiments, evaluate_real, build_report, calibrate_camera, generate_aruco_markers, live_capture
+docs/               system design, final report (+ figures), real-data evaluation, dataset, recording guide, demo guide
 ```
 
 ## Milestones
 | M | Outcome | Status |
 |---|---|---|
 | M1 | Architecture + system diagram | Done |
-| M2 | Acquisition, sync, calibration | Done (code + auto sync); real capture: see the demo guide |
+| M2 | Acquisition, sync, calibration | Done: real phone calibration RMS 0.75 px; sync verified on every run |
 | M3 | ArUco detection + pose | Done |
 | M4 | VO / VIO trajectory | Done (ES-EKF VIO) |
 | M5 | Landmark map + visualization | Done (EKF-SLAM, app) |
 | M6 | Drift correction, loop closure, relocalization, baselines | Done (pose graph, map reuse) |
-| M7 | Experiments + report + demo | Synthetic suite done; real runs: [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md) |
+| M7 | Experiments + report + demo | Done: E1–E5 recorded and evaluated against the survey; report, slides and demo guide |
